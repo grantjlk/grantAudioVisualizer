@@ -51,6 +51,7 @@ if(AUDIOVIS_BUILD_APP)
     add_executable(AudioVisualizer
         src/main.cpp
         src/AudioOutput.cpp
+        src/AudioInput.cpp
         src/Visualizer.cpp
     )
 
