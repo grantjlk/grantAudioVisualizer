@@ -7,6 +7,7 @@
 #include "AudioLoader.h"
 #include "AudioBuffer.h"
 #include "AudioOutput.h"
+#include "AudioInput.h"
 #include "AudioAnalyzer.h"
 #include "Visualizer.h"
 #include "SpscRingBuffer.h"
@@ -17,6 +18,8 @@
 #include <atomic>
 #include <algorithm>
 #include <iomanip>
+#include <memory>
+#include <cstring>
 #include <tinyfiledialogs.h>
 
 #include <fftw3.h>
@@ -29,10 +32,13 @@ static double percentile(const std::vector<double>& sorted, double p) {
 }
 
 int main(int argc, char* argv[]) {
-// 0. Use the file path from the command line if given (so perf runs can use the same file
-// every time), otherwise file dialog popup to select file
+// 0. --mic visualizes the default input device instead of a file. Otherwise use the file path from
+// the command line if given (so perf runs can use the same file every time), or a file dialog popup
+    bool micMode = argc > 1 && std::strcmp(argv[1], "--mic") == 0;
     char const * selection = nullptr;
-    if (argc > 1) {
+    if (micMode) {
+        // no file needed
+    } else if (argc > 1) {
         selection = argv[1];
     } else {
         const char* filterPatterns[] = { "*.mp3", "*.wav", "*.flac"};
@@ -46,38 +52,61 @@ int main(int argc, char* argv[]) {
             );
     }
 
-    if (!selection) {
+    if (!micMode && !selection) {
         std::cerr << "No file selected\n";
         return 1;
     }
-// 1. Load audio file
-    AudioLoader loader;
-    if (!loader.loadAudioFile(selection)) {
-        std::cerr << "Error: Could not load audio file\n";
-        return 1;
-    }
 
-    std::cout << "Loaded file: "
-              << loader.getSampleRate() << " Hz, "
-              << loader.getChannels() << " channels, "
-              << loader.getDuration() << " seconds\n";
-
-    // 2. Create buffer
-    const int bufferSize = 8192;
-    AudioBuffer buffer(bufferSize, loader);
-
-    // 3. Pre-fill buffer
-    while (buffer.fillBuffer(bufferSize / 2)) {
-        if (buffer.getAvailableReadSamples() >= bufferSize / 2) break;
-    }
-
-    // 4. Create audio output and analyzer
-    // the output callback writes a mono copy of what it just played into playedAudio, and the analyzer
+    // the audio source's callback (playback or mic) writes mono audio into playedAudio, and the analyzer
     // reads it on the render thread. one writer and one reader, so the lock free buffer is safe.
-    // 8192 mono samples is ~186ms, plenty of slack if the render thread stalls for a few frames
+    // 8192 mono samples is ~186ms at 44.1kHz, plenty of slack if the render thread stalls for a few frames
     SpscRingBuffer<float> playedAudio(8192);
-    AudioOutput output(&buffer, &playedAudio, loader.getSampleRate(), loader.getChannels());
-    AudioAnalyzer analyzer(&playedAudio, 1024, loader.getSampleRate());
+
+    // file mode needs a loader, a buffer and an output, mic mode just needs the input.
+    // pointers so each mode only creates its own (AudioBuffer has no default constructor).
+    // the loader is cheap to leave empty, so it's a plain local that mic mode never loads
+    const int bufferSize = 8192;
+    AudioLoader loader;
+    std::unique_ptr<AudioBuffer> buffer;
+    std::unique_ptr<AudioOutput> output;
+    std::unique_ptr<AudioInput> input;
+    int sampleRate = 0;
+
+    if (micMode) {
+// 1-4 (mic). Open the default input device, the analyzer runs at whatever rate it uses
+        input = std::make_unique<AudioInput>(&playedAudio);
+        sampleRate = input->getSampleRate();
+        if (sampleRate == 0) {
+            std::cerr << "Error: Could not open the microphone\n";
+            return 1;
+        }
+        std::cout << "Using microphone: " << sampleRate << " Hz\n";
+    } else {
+// 1. Load audio file
+        if (!loader.loadAudioFile(selection)) {
+            std::cerr << "Error: Could not load audio file\n";
+            return 1;
+        }
+
+        std::cout << "Loaded file: "
+                  << loader.getSampleRate() << " Hz, "
+                  << loader.getChannels() << " channels, "
+                  << loader.getDuration() << " seconds\n";
+
+        // 2. Create buffer
+        buffer = std::make_unique<AudioBuffer>(bufferSize, loader);
+
+        // 3. Pre-fill buffer
+        while (buffer->fillBuffer(bufferSize / 2)) {
+            if (buffer->getAvailableReadSamples() >= bufferSize / 2) break;
+        }
+
+        // 4. Create audio output
+        output = std::make_unique<AudioOutput>(buffer.get(), &playedAudio, loader.getSampleRate(), loader.getChannels());
+        sampleRate = loader.getSampleRate();
+    }
+
+    AudioAnalyzer analyzer(&playedAudio, 1024, sampleRate);
 
     // 5. Create window (main thread only - GL context gets set up on the render thread)
     Visualizer visualizer(800, 600, 32);
@@ -89,18 +118,19 @@ int main(int argc, char* argv[]) {
     // optional: Adjust smoothing (0.0 = no smoothing, 0.9 = very smooth)
     visualizer.setSmoothingFactor(0.6f);
 
-    // 6. Start playback
-    if (!output.start()) {
-        std::cerr << "Error: Could not start audio output\n";
+    // 6. Start playback (or capture)
+    bool started = micMode ? input->start() : output->start();
+    if (!started) {
+        std::cerr << "Error: Could not start audio " << (micMode ? "input" : "output") << "\n";
         return 1;
     }
 
-    std::cout << "Playing audio with visualization...\n";
+    std::cout << (micMode ? "Visualizing microphone input...\n" : "Playing audio with visualization...\n");
 
     // 7. Background audio-fill thread
     // fillBuffer used to run in the main loop, but that blocks during window drag/resize,
     // and the ring buffer only holds ~93ms of audio (8192 interleaved stereo samples), so it'd glitch.
-    // runs on its own thread now.
+    // runs on its own thread now. not started at all in mic mode, there's no file to feed
     std::atomic<bool> audioFileEnded{false};
     std::atomic<bool> stopFillThread{false};
     std::atomic<long long> fillTimeNs{0};
@@ -109,10 +139,11 @@ int main(int argc, char* argv[]) {
     // draining its last partial chunk) doesn't show up in the final summary
     std::atomic<int> underrunsAtEof{0};
 
-    std::thread fillThread([&]() {
+    std::thread fillThread;
+    if (!micMode) fillThread = std::thread([&]() {
         while (!stopFillThread.load(std::memory_order_relaxed)) {
             auto fillStart = std::chrono::steady_clock::now();
-            bool more = buffer.fillBuffer(bufferSize / 2);
+            bool more = buffer->fillBuffer(bufferSize / 2);
             fillTimeNs.fetch_add(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - fillStart).count(),
                 std::memory_order_relaxed);
@@ -120,7 +151,7 @@ int main(int argc, char* argv[]) {
 
             if (!more) {
                 std::cout << "End of file reached, waiting for buffer to drain...\n";
-                underrunsAtEof.store(output.getUnderrunCount(), std::memory_order_relaxed);
+                underrunsAtEof.store(output->getUnderrunCount(), std::memory_order_relaxed);
                 // release so underrunsAtEof is guaranteed visible to whoever sees audioFileEnded == true
                 audioFileEnded.store(true, std::memory_order_release);
                 break;
@@ -167,8 +198,11 @@ int main(int argc, char* argv[]) {
 
         std::cout << std::fixed << std::setprecision(3);
 
+        // keep going while the stream runs. a file stops itself when it ends, the mic runs until the window closes
+        auto sourceActive = [&]() { return micMode ? input->isActive() : output->isActive(); };
+
         // main checks shouldClose and sets quitRequested, glfw doesn't synchronize that flag so we don't read it here
-        while (output.isActive() && !quitRequested.load(std::memory_order_relaxed)) {
+        while (sourceActive() && !quitRequested.load(std::memory_order_relaxed)) {
             // frame time = start of last frame to start of this one, so it includes everything (vsync wait too)
             auto frameStart = std::chrono::steady_clock::now();
             if (!firstFrame) {
@@ -218,9 +252,14 @@ int main(int argc, char* argv[]) {
                            << " | Frame avg/worst: " << avgFrameMs << " / " << worstFrameMs << " ms"
                            << " | FFT: " << (fftMs / frameCount) << " ms"
                            << " | Draw: " << (drawMs / frameCount) << " ms"
-                           << " | VSync wait: " << (swapMs / frameCount) << " ms"
-                           << " | Fill: " << fillMsAvg << " ms (" << fillCalls << " calls)"
-                           << " | Underruns: " << output.getUnderrunCount() << "\n";
+                           << " | VSync wait: " << (swapMs / frameCount) << " ms";
+                if (micMode) {
+                    std::cout << " | Dropped: " << input->getDroppedCount()
+                              << " | Input overflows: " << input->getDeviceOverflowCount() << "\n";
+                } else {
+                    std::cout << " | Fill: " << fillMsAvg << " ms (" << fillCalls << " calls)"
+                              << " | Underruns: " << output->getUnderrunCount() << "\n";
+                }
 
                 frameCount = 0;
                 statsTimerStart = now;
@@ -230,10 +269,10 @@ int main(int argc, char* argv[]) {
                 worstFrameMs = 0.0;
             }
 
-            // Stop if buffer drained
-            if (audioFileEnded.load(std::memory_order_acquire) && buffer.getAvailableReadSamples() == 0) {
+            // Stop if buffer drained (file mode only, the mic never runs out)
+            if (!micMode && audioFileEnded.load(std::memory_order_acquire) && buffer->getAvailableReadSamples() == 0) {
                 std::cout << "Playback finished.\n";
-                output.stop();
+                output->stop();
                 break;
             }
         }
@@ -247,11 +286,16 @@ int main(int argc, char* argv[]) {
                       << " | p99.9: " << percentile(allFrameTimesMs, 99.9) << " ms"
                       << " | max: " << allFrameTimesMs.back() << " ms\n";
         }
-        int underruns = audioFileEnded.load(std::memory_order_acquire)
-            ? underrunsAtEof.load(std::memory_order_relaxed)
-            : output.getUnderrunCount();
-        std::cout << "  Underruns: " << underruns << " (ring buffer ran dry)"
-                  << " | Device underflows: " << output.getDeviceUnderflowCount() << "\n";
+        if (micMode) {
+            std::cout << "  Dropped: " << input->getDroppedCount() << " (analyzer fell behind)"
+                      << " | Input overflows: " << input->getDeviceOverflowCount() << "\n";
+        } else {
+            int underruns = audioFileEnded.load(std::memory_order_acquire)
+                ? underrunsAtEof.load(std::memory_order_relaxed)
+                : output->getUnderrunCount();
+            std::cout << "  Underruns: " << underruns << " (ring buffer ran dry)"
+                      << " | Device underflows: " << output->getDeviceUnderflowCount() << "\n";
+        }
 
         quitRequested.store(true, std::memory_order_relaxed);
         glfwMakeContextCurrent(nullptr); // release context so main thread can clean up
@@ -274,9 +318,10 @@ int main(int argc, char* argv[]) {
     renderThread.join();
 
     stopFillThread.store(true, std::memory_order_relaxed);
-    fillThread.join();
+    if (fillThread.joinable()) fillThread.join();
 
-    output.stop();
+    if (micMode) input->stop();
+    else output->stop();
     std::cout << "Program finished.\n";
     return 0;
 }
