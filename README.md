@@ -12,6 +12,7 @@ A cross-platform audio visualization application that renders frequency spectrum
 - **GPU-accelerated rendering** with OpenGL 3.3 Core Profile
 - **Multi-format support**: MP3, WAV, FLAC via libsndfile
 - **Native file dialog** for easy audio file selection
+- **Live microphone input** with `--mic`, visualizes the default input device instead of a file
 - **Resizable window** with responsive visualization
 
 ## Technical Highlights
@@ -91,6 +92,9 @@ Release\AudioVisualizer.exe  # Windows (or Debug\AudioVisualizer.exe for a debug
 
 # Optionally pass a file to skip the file dialog
 Release\AudioVisualizer.exe ..\assets\sweeptest.mp3
+
+# Or visualize your microphone (the default input device) instead of a file
+Release\AudioVisualizer.exe --mic
 ```
 
 ### Tests
@@ -111,7 +115,7 @@ Release\RingBufferBench.exe
 ## Usage
 
 1. Launch the application
-2. Select an audio file using the file dialog
+2. Select an audio file using the file dialog (or start it with `--mic` to use your microphone)
 3. Watch the frequency spectrum visualize your audio in real-time!
 4. Check the window title bar for live measured FPS and frame time
 5. Press **ESC** or close the window to exit
@@ -171,7 +175,7 @@ Each second the console prints a `[Perf]` line, and a run summary with p50/p99/p
 
 ## Future Enhancements
 
-- [ ] Live microphone input support
+- [x] Live microphone input support
 - [ ] Multiple visualization modes (waveform, circular spectrum, etc.)
 - [ ] Dynamic color schemes based on amplitude/frequency
 - [ ] Playback controls (play/pause, seek, volume)
